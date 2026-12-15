@@ -614,10 +614,11 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
 	a.mu.RLock()
 	codexHome := a.codexHome
-	workDir := a.workDir
 	ignorePrefixes := append([]string(nil), a.ignoreSessionPrefixes...)
 	a.mu.RUnlock()
-	return listCodexSessions(workDir, codexHome, ignorePrefixes)
+	// List sessions across all directories so users can browse and /switch to
+	// any existing Codex session regardless of the initial work_dir.
+	return listCodexSessions("", codexHome, ignorePrefixes)
 }
 
 func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {

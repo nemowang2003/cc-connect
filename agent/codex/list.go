@@ -93,9 +93,13 @@ func listCodexSessions(workDir, codexHome string, extraPrefixes ...[]string) ([]
 	if len(extraPrefixes) > 0 {
 		prefixes = extraPrefixes[0]
 	}
-	absWorkDir, err := filepath.Abs(workDir)
-	if err != nil {
-		absWorkDir = workDir
+	var absWorkDir string
+	if strings.TrimSpace(workDir) != "" {
+		var err error
+		absWorkDir, err = filepath.Abs(workDir)
+		if err != nil {
+			absWorkDir = workDir
+		}
 	}
 
 	sessionsDir := filepath.Join(resolveCodexHomeDir(codexHome), "sessions")
@@ -339,6 +343,7 @@ func parseCodexSessionFileDetail(path, filterCwd string, customPrefixes []string
 		Summary:      summary,
 		MessageCount: msgCount,
 		ModifiedAt:   stat.ModTime(),
+		WorkDir:      sessionCwd,
 	}, firstPrompt
 }
 

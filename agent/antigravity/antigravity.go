@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -230,16 +231,194 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, timeout)
 }
 
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
-	return listAntigravitySessions(a.workDir)
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	a.mu.RLock()
+	cmd := a.cmd
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	workDir := a.workDir
+	extraEnv := append([]string(nil), a.configEnv...)
+	a.mu.RUnlock()
+
+	sessionsByID := make(map[string]core.AgentSessionInfo)
+
+	// 1. Primary source: real Antigravity CLI conversations (`agy conversations list` + ~/.gemini/antigravity-cli/brain).
+	for _, s := range listAgyBrainSessions(ctx, cmd, extraArgs, extraEnv) {
+		sessionsByID[s.ID] = s
+	}
+
+	// 2. Fallback: legacy ~/.gemini/tmp/<slug>/chats/*.jsonl (keeps compatibility with older fixtures).
+	if legacy, err := listAntigravitySessions(workDir); err == nil {
+		for _, s := range legacy {
+			if _, exists := sessionsByID[s.ID]; !exists {
+				sessionsByID[s.ID] = s
+			}
+		}
+	}
+
+	sessions := make([]core.AgentSessionInfo, 0, len(sessionsByID))
+	for _, s := range sessionsByID {
+		sessions = append(sessions, s)
+	}
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].ModifiedAt.After(sessions[j].ModifiedAt)
+	})
+	return sessions, nil
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+var agyConversationRowRe = regexp.MustCompile(
+	`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+\S+\s+\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+\S+\s*(.*)$`,
+)
+
+func scanAgyTranscriptMeta(transcriptPath string) (string, int) {
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return "", 0
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var firstUser string
+	var count int
+	for scanner.Scan() {
+		var entry struct {
+			Type    string `json:"type"`
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
+			continue
+		}
+		switch entry.Type {
+		case "USER_INPUT":
+			count++
+			if firstUser == "" {
+				if text := strings.TrimSpace(entry.Content); text != "" {
+					firstUser = strings.Join(strings.Fields(text), " ")
+				}
+			}
+		case "PLANNER_RESPONSE":
+			count++
+		}
+	}
+	return firstUser, count
+}
+
+func listAgyBrainSessions(ctx context.Context, cmdName string, extraArgs, extraEnv []string) []core.AgentSessionInfo {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	brainRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
+	sessionsByID := make(map[string]core.AgentSessionInfo)
+
+	// Query `agy conversations list --limit 0` for authoritative titles & timestamps.
+	if cmdName != "" {
+		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		args := append(append([]string{}, extraArgs...), "conversations", "list", "--limit", "0")
+		c := exec.CommandContext(listCtx, cmdName, args...)
+		c.Env = core.MergeEnv(os.Environ(), extraEnv)
+		out, err := c.Output()
+		cancel()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				m := agyConversationRowRe.FindStringSubmatch(strings.TrimSpace(line))
+				if len(m) != 4 {
+					continue
+				}
+				id := m[1]
+				modTime, _ := time.ParseInLocation("2006-01-02 15:04", m[2], time.Local)
+				title := strings.TrimSpace(m[3])
+				if title == "(untitled)" {
+					title = ""
+				}
+				transcript := filepath.Join(brainRoot, id, ".system_generated", "logs", "transcript.jsonl")
+				fallbackPrompt, msgCount := scanAgyTranscriptMeta(transcript)
+				if title == "" {
+					title = fallbackPrompt
+				}
+				if title == "" {
+					title = id
+				}
+				if utf8.RuneCountInString(title) > 60 {
+					title = string([]rune(title)[:60]) + "..."
+				}
+				sessionsByID[id] = core.AgentSessionInfo{
+					ID:           id,
+					Summary:      title,
+					MessageCount: msgCount,
+					ModifiedAt:   modTime,
+				}
+			}
+		}
+	}
+
+	// Also pick up any brain directories not returned by CLI (e.g., if CLI was unavailable).
+	if entries, err := os.ReadDir(brainRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			id := entry.Name()
+			if _, exists := sessionsByID[id]; exists {
+				continue
+			}
+			transcript := filepath.Join(brainRoot, id, ".system_generated", "logs", "transcript.jsonl")
+			info, err := os.Stat(transcript)
+			if err != nil {
+				continue
+			}
+			prompt, msgCount := scanAgyTranscriptMeta(transcript)
+			if prompt == "" {
+				prompt = id
+			}
+			if utf8.RuneCountInString(prompt) > 60 {
+				prompt = string([]rune(prompt)[:60]) + "..."
+			}
+			sessionsByID[id] = core.AgentSessionInfo{
+				ID:           id,
+				Summary:      prompt,
+				MessageCount: msgCount,
+				ModifiedAt:   info.ModTime(),
+			}
+		}
+	}
+
+	sessions := make([]core.AgentSessionInfo, 0, len(sessionsByID))
+	for _, s := range sessionsByID {
+		sessions = append(sessions, s)
+	}
+	return sessions
+}
+
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	a.mu.RLock()
+	cmdName := a.cmd
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	extraEnv := append([]string(nil), a.configEnv...)
+	workDir := a.workDir
+	a.mu.RUnlock()
+
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
+	brainDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", sessionID)
+	if _, err := os.Stat(brainDir); err == nil {
+		if cmdName != "" {
+			cleanCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			args := append(append([]string{}, extraArgs...), "conversations", "clean", "--yes", sessionID)
+			c := exec.CommandContext(cleanCtx, cmdName, args...)
+			c.Env = core.MergeEnv(os.Environ(), extraEnv)
+			err := c.Run()
+			cancel()
+			if err == nil {
+				return nil
+			}
+		}
+		return os.RemoveAll(brainDir)
+	}
+
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(workDir), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)

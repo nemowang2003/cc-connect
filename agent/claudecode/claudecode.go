@@ -614,48 +614,47 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 		return nil, fmt.Errorf("claudecode: cannot determine config home")
 	}
 
-	a.mu.RLock()
-	workDir := a.workDir
-	a.mu.RUnlock()
-	absWorkDir, err := filepath.Abs(workDir)
-	if err != nil {
-		return nil, fmt.Errorf("claudecode: resolve work_dir: %w", err)
-	}
-
-	projectDir := findProjectDir(configHome, absWorkDir)
-	if projectDir == "" {
-		return nil, nil
-	}
-
-	entries, err := os.ReadDir(projectDir)
+	projectsRoot := filepath.Join(configHome, "projects")
+	projectDirs, err := os.ReadDir(projectsRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("claudecode: read project dir: %w", err)
+		return nil, fmt.Errorf("claudecode: read projects dir: %w", err)
 	}
 
 	var sessions []core.AgentSessionInfo
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+	for _, proj := range projectDirs {
+		if !proj.IsDir() {
 			continue
 		}
-
-		sessionID := strings.TrimSuffix(name, ".jsonl")
-		info, err := entry.Info()
+		projectDir := filepath.Join(projectsRoot, proj.Name())
+		entries, err := os.ReadDir(projectDir)
 		if err != nil {
 			continue
 		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") || strings.HasPrefix(name, "agent-") {
+				continue
+			}
 
-		summary, msgCount := scanSessionMeta(filepath.Join(projectDir, name))
+			sessionID := strings.TrimSuffix(name, ".jsonl")
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
 
-		sessions = append(sessions, core.AgentSessionInfo{
-			ID:           sessionID,
-			Summary:      summary,
-			MessageCount: msgCount,
-			ModifiedAt:   info.ModTime(),
-		})
+			summary, msgCount, cwd := scanSessionMetaWithCwd(filepath.Join(projectDir, name))
+
+			sessions = append(sessions, core.AgentSessionInfo{
+				ID:           sessionID,
+				Summary:      summary,
+				MessageCount: msgCount,
+				ModifiedAt:   info.ModTime(),
+				WorkDir:      cwd,
+			})
+		}
 	}
 
 	sort.Slice(sessions, func(i, j int) bool {
@@ -663,6 +662,30 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 	})
 
 	return sessions, nil
+}
+
+func findClaudeSessionFile(configHome, absWorkDir, sessionID string) string {
+	if projectDir := findProjectDir(configHome, absWorkDir); projectDir != "" {
+		candidate := filepath.Join(projectDir, sessionID+".jsonl")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	projectsRoot := filepath.Join(configHome, "projects")
+	projectDirs, err := os.ReadDir(projectsRoot)
+	if err != nil {
+		return ""
+	}
+	for _, proj := range projectDirs {
+		if !proj.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(projectsRoot, proj.Name(), sessionID+".jsonl")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
@@ -677,12 +700,8 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("claudecode: resolve work_dir: %w", err)
 	}
-	projectDir := findProjectDir(configHome, absWorkDir)
-	if projectDir == "" {
-		return fmt.Errorf("session not found")
-	}
-	path := filepath.Join(projectDir, sessionID+".jsonl")
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	path := findClaudeSessionFile(configHome, absWorkDir, sessionID)
+	if path == "" {
 		return fmt.Errorf("session file not found: %s", sessionID)
 	}
 	return os.Remove(path)
@@ -710,9 +729,14 @@ func extractStringContent(raw json.RawMessage) string {
 var maxSessionJSONLLineSize = 64 * 1024 * 1024
 
 func scanSessionMeta(path string) (string, int) {
+	summary, count, _ := scanSessionMetaWithCwd(path)
+	return summary, count
+}
+
+func scanSessionMetaWithCwd(path string) (string, int, string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0
+		return "", 0, ""
 	}
 	defer f.Close()
 
@@ -722,11 +746,13 @@ func scanSessionMeta(path string) (string, int) {
 	var firstUserMessage string
 	var aiTitle string
 	var customTitle string
+	var cwd string
 	var count int
 
 	for scanner.Scan() {
 		var entry struct {
 			Type        string `json:"type"`
+			Cwd         string `json:"cwd"`
 			AITitle     string `json:"aiTitle"`
 			CustomTitle string `json:"customTitle"`
 			Message     struct {
@@ -735,6 +761,9 @@ func scanSessionMeta(path string) (string, int) {
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
 			continue
+		}
+		if cwd == "" && entry.Cwd != "" {
+			cwd = entry.Cwd
 		}
 		switch entry.Type {
 		case "ai-title":
@@ -771,7 +800,7 @@ func scanSessionMeta(path string) (string, int) {
 	if utf8.RuneCountInString(summary) > 40 {
 		summary = string([]rune(summary)[:40]) + "..."
 	}
-	return summary, count
+	return summary, count, cwd
 }
 
 var xmlTagRe = regexp.MustCompile(`<[^>]+>`)
@@ -804,12 +833,10 @@ func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int
 	workDir := a.workDir
 	a.mu.RUnlock()
 	absWorkDir, _ := filepath.Abs(workDir)
-	projectDir := findProjectDir(configHome, absWorkDir)
-	if projectDir == "" {
-		return nil, fmt.Errorf("claudecode: project dir not found")
+	path := findClaudeSessionFile(configHome, absWorkDir, sessionID)
+	if path == "" {
+		return nil, fmt.Errorf("claudecode: session file not found: %s", sessionID)
 	}
-
-	path := filepath.Join(projectDir, sessionID+".jsonl")
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("claudecode: open session file: %w", err)

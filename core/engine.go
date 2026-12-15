@@ -8470,8 +8470,12 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 					displayName = string([]rune(displayName)[:40]) + "…"
 				}
 			}
-			sb.WriteString(fmt.Sprintf("%s **%d.** %s · **%d** msgs · %s\n",
-				marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
+			dirSuffix := ""
+			if s.WorkDir != "" {
+				dirSuffix = " · `" + shortenHomeDir(s.WorkDir) + "`"
+			}
+			sb.WriteString(fmt.Sprintf("%s **%d.** %s%s · **%d** msgs · %s\n",
+				marker, i+1, displayName, dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
 		}
 		if totalPages > 1 {
 			sb.WriteString(fmt.Sprintf(e.i18n.T(MsgListPageHint), page, totalPages))
@@ -8522,6 +8526,17 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	slog.Info("cmdSwitch: cleaning up old session", "session_key", msg.SessionKey)
 	e.cleanupInteractiveState(interactiveKey)
 	slog.Info("cmdSwitch: cleanup done", "session_key", msg.SessionKey)
+	if matched.WorkDir != "" && !e.multiWorkspace {
+		if info, err := os.Stat(matched.WorkDir); err == nil && info.IsDir() {
+			if switcher, ok := agent.(WorkDirSwitcher); ok {
+				switcher.SetWorkDir(matched.WorkDir)
+				if e.projectState != nil {
+					e.projectState.SetWorkDirOverride(matched.WorkDir)
+					e.projectState.Save()
+				}
+			}
+		}
+	}
 	if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
 		if _, err := sessions.SwitchSession(msg.SessionKey, localID); err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
@@ -8559,6 +8574,20 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	}
 	e.reply(p, msg.ReplyCtx,
 		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
+}
+
+func shortenHomeDir(dir string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return dir
+	}
+	if dir == home {
+		return "~"
+	}
+	if strings.HasPrefix(dir, home+string(os.PathSeparator)) {
+		return "~" + dir[len(home):]
+	}
+	return dir
 }
 
 // matchSession resolves a user query to an agent session. Priority:
