@@ -8258,11 +8258,62 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 	}
 }
 
+func isPathLikeArg(arg string) bool {
+	return arg == "~" ||
+		strings.HasPrefix(arg, "~/") ||
+		strings.HasPrefix(arg, "/") ||
+		strings.HasPrefix(arg, "./") ||
+		strings.HasPrefix(arg, "../")
+}
+
+func resolveNewSessionDir(raw string) (string, error) {
+	expanded := raw
+	if raw == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		expanded = home
+	} else if strings.HasPrefix(raw, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		expanded = filepath.Join(home, raw[2:])
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("directory does not exist: %s", raw)
+	}
+	return abs, nil
+}
+
 func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
-	_, sessions, interactiveKey, err := e.commandContext(p, msg)
+	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
+	}
+
+	targetDir := ""
+	nameArgs := args
+	if len(args) > 0 && isPathLikeArg(args[0]) {
+		resolved, dirErr := resolveNewSessionDir(args[0])
+		if dirErr != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgDirInvalidPath, args[0]))
+			return
+		}
+		targetDir = resolved
+		nameArgs = args[1:]
+	} else if !e.multiWorkspace {
+		// Reset to default home dir on bare /new so prior /switch dirs never leak.
+		if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+			targetDir = home
+		}
 	}
 
 	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
@@ -8284,6 +8335,12 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	e.closingMu.Unlock()
 	slog.Info("cmdNew: cleanup done, creating new session", "session_key", msg.SessionKey)
 
+	if targetDir != "" && !e.multiWorkspace {
+		if switcher, ok := agent.(WorkDirSwitcher); ok {
+			switcher.SetWorkDir(targetDir)
+		}
+	}
+
 	// Clear old session's agent session ID so it cannot be resumed
 	old := sessions.GetOrCreateActive(msg.SessionKey)
 	old.SetAgentSessionID("", "")
@@ -8291,13 +8348,16 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	sessions.Save()
 
 	name := ""
-	if len(args) > 0 {
-		name = strings.Join(args, " ")
+	if len(nameArgs) > 0 {
+		name = strings.Join(nameArgs, " ")
 	}
 	sessions.NewSession(msg.SessionKey, name)
 	reply := e.i18n.T(MsgNewSessionCreated)
 	if name != "" {
 		reply = e.i18n.Tf(MsgNewSessionCreatedName, name)
+	}
+	if len(args) > 0 && isPathLikeArg(args[0]) && targetDir != "" {
+		reply += fmt.Sprintf("\n📁 `%s`", shortenHomeDir(targetDir))
 	}
 	if previousBusy {
 		if closeUnconfirmed {
@@ -8530,10 +8590,6 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		if info, err := os.Stat(matched.WorkDir); err == nil && info.IsDir() {
 			if switcher, ok := agent.(WorkDirSwitcher); ok {
 				switcher.SetWorkDir(matched.WorkDir)
-				if e.projectState != nil {
-					e.projectState.SetWorkDirOverride(matched.WorkDir)
-					e.projectState.Save()
-				}
 			}
 		}
 	}
