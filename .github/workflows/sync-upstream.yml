@@ -1,0 +1,258 @@
+name: Sync Upstream Release
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (11:00 Asia/Shanghai)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Optional upstream release tag to rebase onto (defaults to latest stable release)'
+        required: false
+        type: string
+      dry_run:
+        description: 'Run rebase and tests without pushing main or creating issues'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: chenhg5/cc-connect
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Resolve upstream release and base commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          set -euo pipefail
+
+          target_tag="${INPUT_TARGET_TAG}"
+          if [ -z "$target_tag" ]; then
+            target_tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream 'refs/tags/v*:refs/upstream-tags/v*'
+
+          if ! git rev-parse --verify "refs/upstream-tags/${target_tag}^{commit}" >/dev/null 2>&1; then
+            echo "Upstream tag not found: $target_tag" >&2
+            exit 1
+          fi
+
+          old_head="$(git rev-parse HEAD)"
+          target_sha="$(git rev-parse "refs/upstream-tags/${target_tag}^{commit}")"
+
+          {
+            echo "old_head=$old_head"
+            echo "target_tag=$target_tag"
+            echo "target_sha=$target_sha"
+          } >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$target_sha" HEAD; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "main already contains upstream release $target_tag ($target_sha)"
+            exit 0
+          fi
+
+          # Locate the nearest upstream release tag commit on our first-parent history
+          # so release-branch commits outside target_tag's ancestry are never replayed.
+          git for-each-ref --format='%(objectname) %(*objectname) %(refname:strip=2)' refs/upstream-tags \
+            | awk '{
+                sha = ($2 != "" ? $2 : $1)
+                tag = $3
+                if (!(sha in seen) || (seen[sha] ~ /-/ && tag !~ /-/)) {
+                  seen[sha] = tag
+                }
+              }
+              END {
+                for (sha in seen) print sha, seen[sha]
+              }' > "$RUNNER_TEMP/upstream-tags.txt"
+
+          current_base_sha=""
+          current_base_tag="unknown"
+          while IFS= read -r sha; do
+            match="$(awk -v s="$sha" '$1 == s { print $2; exit }' "$RUNNER_TEMP/upstream-tags.txt")"
+            if [ -n "$match" ]; then
+              current_base_sha="$sha"
+              current_base_tag="$match"
+              break
+            fi
+          done < <(git rev-list --first-parent HEAD)
+
+          if [ -z "$current_base_sha" ]; then
+            current_base_sha="$(git merge-base HEAD "$target_sha")"
+          fi
+
+          custom_count="$(git rev-list --count "${current_base_sha}..HEAD")"
+          {
+            echo "needed=true"
+            echo "current_base_sha=$current_base_sha"
+            echo "current_base_tag=$current_base_tag"
+            echo "custom_count=$custom_count"
+          } >> "$GITHUB_OUTPUT"
+          echo "Syncing main: ${current_base_tag} (${current_base_sha:0:8}) -> ${target_tag} (${target_sha:0:8}), replaying ${custom_count} commit(s)"
+
+      - name: Rebase custom commits onto upstream release
+        id: rebase
+        if: steps.resolve.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          target_sha="${{ steps.resolve.outputs.target_sha }}"
+          current_base_sha="${{ steps.resolve.outputs.current_base_sha }}"
+          log_file="$RUNNER_TEMP/rebase.log"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rebase --onto "$target_sha" "$current_base_sha" HEAD >"$log_file" 2>&1; then
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+            echo "new_head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            cat "$log_file"
+          else
+            {
+              echo ""
+              echo "=== git status ==="
+              git status || true
+              echo ""
+              echo "=== git diff ==="
+              git diff || true
+            } >> "$log_file" 2>&1
+            git rebase --abort || true
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            tail -n 120 "$log_file"
+          fi
+
+      - name: Set up Go
+        if: steps.resolve.outputs.needed == 'true' && steps.rebase.outputs.status == 'clean'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build and test rebased main
+        id: test
+        if: steps.resolve.outputs.needed == 'true' && steps.rebase.outputs.status == 'clean'
+        run: |
+          set -euo pipefail
+          log_file="$RUNNER_TEMP/test.log"
+          if {
+            go build -tags=no_web ./...
+            go test -tags=no_web ./core/... ./agent/codex/... ./agent/claudecode/... ./agent/antigravity/...
+          } >"$log_file" 2>&1; then
+            echo "status=pass" >> "$GITHUB_OUTPUT"
+            tail -n 40 "$log_file"
+          else
+            echo "status=fail" >> "$GITHUB_OUTPUT"
+            tail -n 120 "$log_file"
+          fi
+
+      - name: Push rebased main
+        if: >-
+          steps.resolve.outputs.needed == 'true' &&
+          steps.rebase.outputs.status == 'clean' &&
+          steps.test.outputs.status == 'pass' &&
+          inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          old_head="${{ steps.resolve.outputs.old_head }}"
+          target_tag="${{ steps.resolve.outputs.target_tag }}"
+
+          git push --force-with-lease="refs/heads/main:${old_head}" origin HEAD:refs/heads/main
+          git push origin "refs/upstream-tags/${target_tag}:refs/tags/${target_tag}" || true
+
+          # Close any open sync issue for this release tag now that sync succeeded
+          open_issues="$(gh issue list --state open --search "\"upstream-sync: ${target_tag}\" in:title" --json number --jq '.[].number')"
+          for num in $open_issues; do
+            gh issue close "$num" --comment "Synced \`main\` cleanly onto \`${target_tag}\` (\`${{ steps.rebase.outputs.new_head }}\`)."
+          done
+
+      - name: Open or update Issue on conflict or test failure
+        if: >-
+          steps.resolve.outputs.needed == 'true' &&
+          (steps.rebase.outputs.status == 'conflict' || steps.test.outputs.status == 'fail') &&
+          inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          target_tag="${{ steps.resolve.outputs.target_tag }}"
+          current_base_tag="${{ steps.resolve.outputs.current_base_tag }}"
+          current_base_sha="${{ steps.resolve.outputs.current_base_sha }}"
+
+          if [ "${{ steps.rebase.outputs.status }}" = "conflict" ]; then
+            reason="变基冲突"
+            log_file="$RUNNER_TEMP/rebase.log"
+          else
+            reason="构建/测试失败"
+            log_file="$RUNNER_TEMP/test.log"
+          fi
+
+          title="upstream-sync: ${target_tag} ${reason}"
+          snippet="$(tail -n 120 "$log_file")"
+          body=$(cat <<EOF
+          Automated rebase of \`main\` from \`${current_base_tag}\` (\`${current_base_sha}\`) onto upstream release \`${target_tag}\` failed (**${reason}**).
+
+          ### Local Resolution Steps
+          \`\`\`bash
+          git fetch https://github.com/${UPSTREAM_REPO}.git tag ${target_tag}
+          git rebase --onto ${target_tag} ${current_base_sha} main
+          go test -tags=no_web ./core/... ./agent/codex/... ./agent/claudecode/... ./agent/antigravity/...
+          git push --force-with-lease origin main
+          \`\`\`
+
+          ### Failure Log (tail)
+          \`\`\`text
+          ${snippet}
+          \`\`\`
+          EOF
+          )
+
+          existing="$(gh issue list --state open --search "\"upstream-sync: ${target_tag}\" in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Upstream Sync Summary"
+            echo "- Upstream repo: \`${UPSTREAM_REPO}\`"
+            echo "- Target release: \`${{ steps.resolve.outputs.target_tag }}\`"
+            echo "- Needed sync: \`${{ steps.resolve.outputs.needed }}\`"
+            echo "- Base: \`${{ steps.resolve.outputs.current_base_tag }}\`"
+            echo "- Rebase status: \`${{ steps.rebase.outputs.status || 'skipped' }}\`"
+            echo "- Test status: \`${{ steps.test.outputs.status || 'skipped' }}\`"
+            echo "- Dry run: \`${{ inputs.dry_run || false }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail job on conflict or test failure
+        if: >-
+          steps.resolve.outputs.needed == 'true' &&
+          (steps.rebase.outputs.status == 'conflict' || steps.test.outputs.status == 'fail')
+        run: |
+          echo "Upstream sync failed (rebase=${{ steps.rebase.outputs.status }}, test=${{ steps.test.outputs.status }})." >&2
+          exit 1
