@@ -8464,12 +8464,67 @@ func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sess
 // dirCardPageSize is the max directory history rows per card page (Feishu / other card UIs).
 const dirCardPageSize = 20
 
+type indexedAgentSession struct {
+	index   int
+	session AgentSessionInfo
+}
+
+// parseListArgs parses `/list [query...] [page]`.
+func parseListArgs(args []string) (query string, page int) {
+	page = 1
+	if len(args) == 0 {
+		return "", 1
+	}
+	if len(args) == 1 {
+		if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
+			return "", n
+		}
+		return strings.TrimSpace(args[0]), 1
+	}
+	if n, err := strconv.Atoi(args[len(args)-1]); err == nil && n > 0 {
+		return strings.TrimSpace(strings.Join(args[:len(args)-1], " ")), n
+	}
+	return strings.TrimSpace(strings.Join(args, " ")), 1
+}
+
+// filterIndexedSessions performs a literal (case-insensitive) substring match
+// while preserving each session's 1-based global index so `/switch <n>` stays
+// consistent. Queries starting with "/" or "~" match strictly against WorkDir.
+func filterIndexedSessions(agentSessions []AgentSessionInfo, sessions *SessionManager, query string) []indexedAgentSession {
+	q := strings.ToLower(strings.TrimSpace(query))
+	pathOnly := strings.HasPrefix(q, "/") || strings.HasPrefix(q, "~")
+	out := make([]indexedAgentSession, 0, len(agentSessions))
+	for i, s := range agentSessions {
+		if q != "" {
+			shortDir := shortenHomeDir(s.WorkDir)
+			matched := strings.Contains(strings.ToLower(s.WorkDir), q) ||
+				strings.Contains(strings.ToLower(shortDir), q)
+			if !matched && !pathOnly {
+				customName := ""
+				if sessions != nil {
+					customName = sessions.GetSessionName(s.ID)
+				}
+				matched = strings.Contains(strings.ToLower(customName), q) ||
+					strings.Contains(strings.ToLower(s.Summary), q) ||
+					strings.Contains(strings.ToLower(s.ID), q)
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, indexedAgentSession{index: i + 1, session: s})
+	}
+	return out
+}
+
 func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 	agent, sessions, _, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
+
+	query, page := parseListArgs(args)
 
 	if !supportsCards(p) {
 		agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
@@ -8482,15 +8537,14 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 			return
 		}
 
-		total := len(agentSessions)
-		totalPages := (total + listPageSize - 1) / listPageSize
-
-		page := 1
-		if len(args) > 0 {
-			if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
-				page = n
-			}
+		filtered := filterIndexedSessions(agentSessions, sessions, query)
+		if len(filtered) == 0 {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf("No sessions matching %q (total: %d).", query, len(agentSessions)))
+			return
 		}
+
+		total := len(filtered)
+		totalPages := (total + listPageSize - 1) / listPageSize
 		if page > totalPages {
 			page = totalPages
 		}
@@ -8502,6 +8556,9 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		}
 
 		agentName := agent.Name()
+		if query != "" {
+			agentName = fmt.Sprintf("%s [%s]", agentName, query)
+		}
 		activeSession := sessions.GetOrCreateActive(msg.SessionKey)
 		activeAgentID := activeSession.GetAgentSessionID()
 
@@ -8512,7 +8569,8 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 			sb.WriteString(fmt.Sprintf(e.i18n.T(MsgListTitle), agentName, total))
 		}
 		for i := start; i < end; i++ {
-			s := agentSessions[i]
+			item := filtered[i]
+			s := item.session
 			marker := "◻"
 			if s.ID == activeAgentID && activeAgentID != "" || s.ID == localSessionPrefix+activeSession.ID {
 				marker = "▶"
@@ -8535,7 +8593,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 				dirSuffix = " · `" + shortenHomeDir(s.WorkDir) + "`"
 			}
 			sb.WriteString(fmt.Sprintf("%s **%d.** %s%s · **%d** msgs · %s\n",
-				marker, i+1, displayName, dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
+				marker, item.index, displayName, dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
 		}
 		if totalPages > 1 {
 			sb.WriteString(fmt.Sprintf(e.i18n.T(MsgListPageHint), page, totalPages))
@@ -8545,13 +8603,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	page := 1
-	if len(args) > 0 {
-		if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
-			page = n
-		}
-	}
-	card, err := e.renderListCard(msg.SessionKey, page)
+	card, err := e.renderListCardFiltered(msg.SessionKey, query, page)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, err.Error())
 		return
@@ -14899,6 +14951,10 @@ func (e *Engine) renderModeCard() *Card {
 }
 
 func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
+	return e.renderListCardFiltered(sessionKey, "", page)
+}
+
+func (e *Engine) renderListCardFiltered(sessionKey string, query string, page int) (*Card, error) {
 	agent, sessions := e.sessionContextForKey(sessionKey)
 	agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
 	if err != nil {
@@ -14908,7 +14964,13 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 		return e.simpleCard(e.i18n.Tf(MsgCardTitleSessions, agent.Name(), 0), "turquoise", e.i18n.T(MsgListEmpty)), nil
 	}
 
-	total := len(agentSessions)
+	filtered := filterIndexedSessions(agentSessions, sessions, query)
+	if len(filtered) == 0 {
+		title := e.i18n.Tf(MsgCardTitleSessions, fmt.Sprintf("%s [%s]", agent.Name(), query), 0)
+		return e.simpleCard(title, "turquoise", fmt.Sprintf("No sessions matching %q (total: %d).", query, len(agentSessions))), nil
+	}
+
+	total := len(filtered)
 	totalPages := (total + listPageSize - 1) / listPageSize
 	if page > totalPages {
 		page = totalPages
@@ -14921,6 +14983,9 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 	}
 
 	agentName := agent.Name()
+	if query != "" {
+		agentName = fmt.Sprintf("%s [%s]", agentName, query)
+	}
 	activeSession := sessions.GetOrCreateActive(sessionKey)
 	activeAgentID := activeSession.GetAgentSessionID()
 
@@ -14933,7 +14998,8 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 
 	cb := NewCard().Title(titleStr, "turquoise")
 	for i := start; i < end; i++ {
-		s := agentSessions[i]
+		item := filtered[i]
+		s := item.session
 		marker := "◻"
 		if s.ID == activeAgentID && activeAgentID != "" || s.ID == localSessionPrefix+activeSession.ID {
 			marker = "▶"
@@ -14960,10 +15026,10 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			dirSuffix = " · `" + shortenHomeDir(s.WorkDir) + "`"
 		}
 		cb.ListItemBtn(
-			e.i18n.Tf(MsgListItem, marker, i+1, displayName+dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
-			fmt.Sprintf("#%d", i+1),
+			e.i18n.Tf(MsgListItem, marker, item.index, displayName+dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
+			fmt.Sprintf("#%d", item.index),
 			btnType,
-			fmt.Sprintf("act:/switch %d", i+1),
+			fmt.Sprintf("act:/switch %d", item.index),
 		)
 	}
 

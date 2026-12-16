@@ -277,3 +277,29 @@ func TestShouldFallbackCardToMarkdown(t *testing.T) {
 		t.Errorf("simple notice card should stay a WeCom template_card")
 	}
 }
+
+func TestRenderWeComCardMarkdown(t *testing.T) {
+	card := core.NewCard().
+		Title("codex 会话列表（共 2 条）", "turquoise").
+		ListItemBtn("▶ **1.** 修复企微卡片 · `~/nix-config` · **12** 条消息 · 12-16 08:50", "#1", "primary", "act:/switch 1").
+		ListItemBtn("◻ **2.** 调研工具 · `~/cc-connect` · **8** 条消息 · 12-15 14:20", "#2", "default", "act:/switch 2").
+		Buttons(core.DefaultBtn("返回", "nav:/help"), core.DefaultBtn("下一页", "nav:/list 2")).
+		Note("第 1/2 页 · 发送 /list <页码> 翻页").
+		Build()
+
+	got := renderWeComCardMarkdown(card)
+	want := strings.Join([]string{
+		"### codex 会话列表（共 2 条）",
+		"",
+		"- ▶ **1.** 修复企微卡片 · `~/nix-config` · **12** 条消息 · 12-16 08:50",
+		"- ◻ **2.** 调研工具 · `~/cc-connect` · **8** 条消息 · 12-15 14:20",
+		"",
+		"第 1/2 页 · 发送 /list <页码> 翻页",
+	}, "\n")
+	if got != want {
+		t.Fatalf("renderWeComCardMarkdown mismatch:\ngot:\n%s\n\nwant:\n%s", got, want)
+	}
+	if strings.Contains(got, "[#1]") || strings.Contains(got, "[返回]") {
+		t.Errorf("output should omit non-clickable pseudo-buttons, got:\n%s", got)
+	}
+}

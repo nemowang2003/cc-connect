@@ -32,6 +32,78 @@ func shouldFallbackCardToMarkdown(card *core.Card) bool {
 	return buttonCount > wecomMaxCardButtons
 }
 
+// renderWeComCardMarkdown renders a core.Card into CommonMark-friendly Markdown
+// for WeCom's stream/markdown renderer. Unlike Card.RenderText() (which joins
+// CardListItem rows with single newlines that CommonMark collapses into one
+// paragraph and appends non-clickable [btn] text), this emits proper "- " list
+// items so every row breaks cleanly on WeCom clients.
+func renderWeComCardMarkdown(card *core.Card) string {
+	if card == nil {
+		return ""
+	}
+	var sb strings.Builder
+	if card.Header != nil && strings.TrimSpace(card.Header.Title) != "" {
+		sb.WriteString("### ")
+		sb.WriteString(strings.TrimSpace(card.Header.Title))
+		sb.WriteString("\n\n")
+	}
+
+	inList := false
+	endList := func() {
+		if inList {
+			sb.WriteString("\n")
+			inList = false
+		}
+	}
+
+	for _, elem := range card.Elements {
+		switch e := elem.(type) {
+		case core.CardListItem:
+			text := strings.TrimSpace(e.Text)
+			if text == "" {
+				continue
+			}
+			sb.WriteString("- ")
+			sb.WriteString(text)
+			sb.WriteString("\n")
+			inList = true
+		case core.CardMarkdown:
+			endList()
+			if text := strings.TrimSpace(e.Content); text != "" {
+				sb.WriteString(text)
+				sb.WriteString("\n\n")
+			}
+		case core.CardDivider:
+			endList()
+			sb.WriteString("---\n\n")
+		case core.CardSelect:
+			endList()
+			if e.Placeholder != "" {
+				sb.WriteString("**")
+				sb.WriteString(e.Placeholder)
+				sb.WriteString("**\n\n")
+			}
+			for _, opt := range e.Options {
+				sb.WriteString("- ")
+				sb.WriteString(opt.Text)
+				sb.WriteString("\n")
+			}
+			sb.WriteString("\n")
+		case core.CardNote:
+			endList()
+			if text := strings.TrimSpace(e.Text); text != "" {
+				sb.WriteString(text)
+				sb.WriteString("\n\n")
+			}
+		case core.CardActions:
+			// Omit non-clickable pseudo-buttons in WeCom markdown fallback.
+			endList()
+		}
+	}
+
+	return strings.TrimRight(sb.String(), "\n")
+}
+
 // buildWeComTemplateCard converts a core.Card into a WeCom template_card payload.
 func buildWeComTemplateCard(card *core.Card) (map[string]any, error) {
 	if card == nil {

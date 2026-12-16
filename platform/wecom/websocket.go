@@ -544,7 +544,7 @@ var _ core.CardSender = (*WSPlatform)(nil)
 // SendCard sends a structured card via aibot_send_msg. Implements core.CardSender.
 func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) error {
 	if shouldFallbackCardToMarkdown(card) {
-		return p.Send(ctx, rctx, card.RenderText())
+		return p.Send(ctx, rctx, renderWeComCardMarkdown(card))
 	}
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
@@ -587,7 +587,7 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 		return p.SendCard(ctx, rctx, card)
 	}
 	if shouldFallbackCardToMarkdown(card) {
-		return p.Reply(ctx, rctx, card.RenderText())
+		return p.Reply(ctx, rctx, renderWeComCardMarkdown(card))
 	}
 
 	cardPayload, err := buildWeComTemplateCard(card)
