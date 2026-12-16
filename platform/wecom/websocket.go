@@ -543,6 +543,9 @@ var _ core.CardSender = (*WSPlatform)(nil)
 
 // SendCard sends a structured card via aibot_send_msg. Implements core.CardSender.
 func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) error {
+	if shouldFallbackCardToMarkdown(card) {
+		return p.Send(ctx, rctx, card.RenderText())
+	}
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
 		return fmt.Errorf("wecom-ws: send card: invalid reply context type %T", rctx)
@@ -582,6 +585,9 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 	}
 	if rc.reqID == "" {
 		return p.SendCard(ctx, rctx, card)
+	}
+	if shouldFallbackCardToMarkdown(card) {
+		return p.Reply(ctx, rctx, card.RenderText())
 	}
 
 	cardPayload, err := buildWeComTemplateCard(card)

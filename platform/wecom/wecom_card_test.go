@@ -232,3 +232,48 @@ func TestBuildWeComTemplateCard_ButtonCardWithoutHeaderGetsTitle(t *testing.T) {
 		t.Fatalf("button card without header must still carry main_title, got %v", payload["main_title"])
 	}
 }
+
+func TestShouldFallbackCardToMarkdown(t *testing.T) {
+	listCard := core.NewCard().
+		Title("Sessions", "turquoise").
+		ListItemBtn("▶ **1.** hello · `~/nix-config` · **3** msgs · 12-16 09:00", "#1", "primary", "act:/switch 1").
+		Build()
+	if !shouldFallbackCardToMarkdown(listCard) {
+		t.Errorf("list card with CardListItem should fall back to markdown on WeCom")
+	}
+
+	manyBtns := core.NewCard().
+		Title("Options", "blue").
+		Buttons(
+			core.DefaultBtn("1", "a1"),
+			core.DefaultBtn("2", "a2"),
+			core.DefaultBtn("3", "a3"),
+			core.DefaultBtn("4", "a4"),
+			core.DefaultBtn("5", "a5"),
+			core.DefaultBtn("6", "a6"),
+			core.DefaultBtn("7", "a7"),
+		).
+		Build()
+	if !shouldFallbackCardToMarkdown(manyBtns) {
+		t.Errorf("card with >6 buttons should fall back to markdown on WeCom")
+	}
+
+	permCard := core.NewCard().
+		Title("Permission Request", "red").
+		Markdown("Allow tool?").
+		Buttons(
+			core.PrimaryBtn("Allow", "perm:allow"),
+			core.DangerBtn("Deny", "perm:deny"),
+			core.DefaultBtn("Allow All", "perm:allow_all"),
+			core.DefaultBtn("Deny All", "perm:deny_all"),
+		).
+		Build()
+	if shouldFallbackCardToMarkdown(permCard) {
+		t.Errorf("4-button permission card should stay a WeCom template_card")
+	}
+
+	noticeCard := core.NewCard().Title("Status", "blue").Markdown("OK").Build()
+	if shouldFallbackCardToMarkdown(noticeCard) {
+		t.Errorf("simple notice card should stay a WeCom template_card")
+	}
+}

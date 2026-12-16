@@ -9,6 +9,29 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+// wecomMaxCardButtons is WeCom's template_card button_list limit.
+const wecomMaxCardButtons = 6
+
+// shouldFallbackCardToMarkdown returns true when a core.Card cannot be safely
+// rendered as a WeCom template_card. WeCom caps horizontal_content_list at 6
+// entries (with 5-char keynames) and rejects larger lists like /list with
+// errcode=42035, and caps button_list at 6 buttons.
+func shouldFallbackCardToMarkdown(card *core.Card) bool {
+	if card == nil {
+		return false
+	}
+	buttonCount := 0
+	for _, elem := range card.Elements {
+		switch e := elem.(type) {
+		case core.CardListItem:
+			return true
+		case core.CardActions:
+			buttonCount += len(e.Buttons)
+		}
+	}
+	return buttonCount > wecomMaxCardButtons
+}
+
 // buildWeComTemplateCard converts a core.Card into a WeCom template_card payload.
 func buildWeComTemplateCard(card *core.Card) (map[string]any, error) {
 	if card == nil {

@@ -619,11 +619,17 @@ var _ core.CardSender = (*Platform)(nil)
 
 // SendCard sends a structured card to the user. Implements core.CardSender.
 func (p *Platform) SendCard(ctx context.Context, rctx any, card *core.Card) error {
+	if shouldFallbackCardToMarkdown(card) {
+		return p.Send(ctx, rctx, card.RenderText())
+	}
 	return p.sendCardInternal(ctx, rctx, card)
 }
 
 // ReplyCard replies with a structured card to the user. Implements core.CardSender.
 func (p *Platform) ReplyCard(ctx context.Context, rctx any, card *core.Card) error {
+	if shouldFallbackCardToMarkdown(card) {
+		return p.Reply(ctx, rctx, card.RenderText())
+	}
 	return p.sendCardInternal(ctx, rctx, card)
 }
 

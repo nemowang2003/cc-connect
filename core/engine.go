@@ -8266,20 +8266,20 @@ func isPathLikeArg(arg string) bool {
 		strings.HasPrefix(arg, "../")
 }
 
-func resolveNewSessionDir(raw string) (string, error) {
-	expanded := raw
-	if raw == "~" {
+func resolveNewSessionDir(inputDir string) (string, error) {
+	expanded := inputDir
+	if inputDir == "~" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
 		expanded = home
-	} else if strings.HasPrefix(raw, "~/") {
+	} else if strings.HasPrefix(inputDir, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		expanded = filepath.Join(home, raw[2:])
+		expanded = filepath.Join(home, inputDir[2:])
 	}
 	abs, err := filepath.Abs(expanded)
 	if err != nil {
@@ -8287,7 +8287,7 @@ func resolveNewSessionDir(raw string) (string, error) {
 	}
 	info, err := os.Stat(abs)
 	if err != nil || !info.IsDir() {
-		return "", fmt.Errorf("directory does not exist: %s", raw)
+		return "", fmt.Errorf("directory does not exist: %s", inputDir)
 	}
 	return abs, nil
 }
@@ -14955,8 +14955,12 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 		if s.ID == activeAgentID && activeAgentID != "" || s.ID == localSessionPrefix+activeSession.ID {
 			btnType = "primary"
 		}
+		dirSuffix := ""
+		if s.WorkDir != "" {
+			dirSuffix = " · `" + shortenHomeDir(s.WorkDir) + "`"
+		}
 		cb.ListItemBtn(
-			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
+			e.i18n.Tf(MsgListItem, marker, i+1, displayName+dirSuffix, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
 			fmt.Sprintf("act:/switch %d", i+1),
